@@ -1,0 +1,748 @@
+# Project Documentation: Breast Cancer Diagnostic
+
+**Author:** Avni Singh
+**Dataset:** Breast Cancer Wisconsin (Diagnostic) Data Set (UCI Machine Learning Repository, via Kaggle)
+**Task:** Binary classification, benign vs malignant tumour
+
+This document explains how the project is organised, how the code works, how to reproduce the results, and the main design decisions. For a short summary and the results, see [README.md](README.md).
+
+> **Disclaimer:** This is an educational project. It is not a medical device and must not be used for diagnosis. Only a doctor can diagnose cancer.
+
+---
+
+## Table of contents
+
+1. [Project overview](#1-project-overview)
+2. [Repository structure](#2-repository-structure)
+3. [Setup and installation](#3-setup-and-installation)
+4. [Data description](#4-data-description)
+5. [Pipeline overview](#5-pipeline-overview)
+6. [Code reference](#6-code-reference)
+7. [Modelling and evaluation](#7-modelling-and-evaluation)
+8. [Dashboard](#8-dashboard)
+9. [Notebook](#9-notebook)
+10. [Assumptions and limitations](#10-assumptions-and-limitations)
+11. [Troubleshooting](#11-troubleshooting)
+12. [Future improvements](#12-future-improvements)
+13. [Glossary](#13-glossary)
+14. [Source code](#14-source-code)
+
+---
+
+## 1. Project overview
+
+When a lump is found in the breast, a doctor can take a few cells with a thin needle (a fine needle aspirate). A digitized image of those cells is analysed to measure the cell nuclei: how large, how rough, how irregular they are. This project uses those measurements to predict whether the tumour is **benign** (not cancer) or **malignant** (cancer).
+
+The project covers the full workflow of a classification project:
+
+- Data loading, inspection and cleaning
+- Exploratory data analysis (EDA) and visualisation, including PCA
+- Scaling inside a pipeline to prevent data leakage
+- Comparison of six models against a simple baseline using cross-validation
+- Evaluation that focuses on the dangerous mistake (a missed cancer)
+- Decision-threshold analysis
+- Experiments with groups of features
+- An interactive Streamlit dashboard
+
+## 2. Repository structure
+
+```
+breast-cancer-diagnostic/
+├── README.md              Short overview, results and findings
+├── DOCUMENTATION.md       This document
+├── app.py                 Streamlit dashboard
+├── requirements.txt       Python dependencies
+├── .gitignore             Files excluded from Git
+├── data/
+│   └── data.csv           The dataset
+├── notebooks/
+│   └── breast_cancer_diagnostic.ipynb   EDA, experiments and plots
+├── src/
+│   ├── preprocess.py      Cleaning, pipeline and importance helpers
+│   └── train.py           Training and evaluation script
+└── outputs/               Created by train.py (results, model, plots)
+```
+
+| Path | Purpose |
+|---|---|
+| `src/preprocess.py` | Data preparation code shared by `train.py` and `app.py` |
+| `src/train.py` | Trains and compares the models, saves the best one |
+| `app.py` | Loads the saved model and serves the dashboard |
+| `notebooks/breast_cancer_diagnostic.ipynb` | The full exploratory workflow with plots |
+| `outputs/` | Generated files. The model file `*.pkl` is excluded from Git |
+
+## 3. Setup and installation
+
+**Requirements:** Python 3.9 or newer.
+
+1. Get the code:
+   ```bash
+   git clone <your-repo-url>
+   cd breast-cancer-diagnostic
+   ```
+2. (Optional) create a virtual environment:
+   ```bash
+   python -m venv venv
+   source venv/bin/activate        # Windows: venv\Scripts\activate
+   ```
+3. Install the dependencies:
+   ```bash
+   pip install -r requirements.txt
+   ```
+4. Put the dataset in `data/data.csv`. Download it from the [Kaggle dataset page](https://www.kaggle.com/datasets/uciml/breast-cancer-wisconsin-data).
+
+**Dependencies:** pandas, numpy, scikit-learn, matplotlib, seaborn, joblib, streamlit.
+
+## 4. Data description
+
+The dataset has 569 rows (tumours): 357 benign and 212 malignant. Every feature is numeric.
+
+Ten measurements are computed for the cell nuclei in each image:
+
+| Measurement | Meaning |
+|---|---|
+| radius | Mean distance from the centre to points on the edge |
+| texture | Variation in grey-scale values |
+| perimeter | Length of the outline |
+| area | Size of the nucleus |
+| smoothness | Local variation in radius lengths |
+| compactness | perimeter² / area − 1 |
+| concavity | Severity of concave parts of the outline |
+| concave points | Number of concave parts of the outline |
+| symmetry | How symmetric the shape is |
+| fractal dimension | "Coastline approximation" − 1, a measure of how rough the outline is |
+
+Each measurement is given in three versions, which gives 30 features:
+
+| Version | Column suffix | Meaning |
+|---|---|---|
+| Mean | `_mean` | Average over all cells in the image |
+| Standard error | `_se` | How much the value varies between cells |
+| Worst | `_worst` | The largest (worst) value among the cells |
+
+### Other columns
+
+| Column | Handling |
+|---|---|
+| `id` | Dropped, it carries no information |
+| `diagnosis` | The target. `M` becomes `Malignant` and `B` becomes `Benign` |
+| `Unnamed: 32` | An empty column that appears in the Kaggle file. Dropped during cleaning |
+
+### Data quality notes
+
+- There are no missing values in the real measurements.
+- Many features are strongly correlated. Radius, perimeter and area measure almost the same thing, so they move together.
+- The features have very different scales, so they are standardised before modelling.
+- About 63% of the tumours are benign, so a model that always says "benign" already scores about 63% accuracy. This is why a majority-class baseline is included.
+
+## 5. Pipeline overview
+
+```
+data.csv
+      │
+ load_data()          read the CSV
+      │
+   clean()            drop empty column and ID, diagnosis -> Malignant/Benign
+      │
+  split_xy()          X = 30 features, y = 1 if malignant else 0
+      │
+train_test_split      80% train / 20% test, stratified
+      │
+ StandardScaler       inside a Pipeline, fitted on training data only
+      │
+ 6 models             5-fold cross-validation + test evaluation
+      │
+ best model           highest cross-validated recall, then F1
+      │
+ extra analysis       threshold analysis, feature-group experiments
+      │
+ save                 outputs/ (results, model, plots)
+```
+
+## 6. Code reference
+
+### `src/preprocess.py`
+
+| Name | Description |
+|---|---|
+| `TARGET` | The target column name (`diagnosis`, values `Malignant` / `Benign` after cleaning) |
+| `load_data(path)` | Reads the CSV into a DataFrame |
+| `clean(df)` | Strips names, drops empty columns and the ID, and converts the diagnosis |
+| `split_xy(df)` | Returns the features `X` and the target `y` (1 = malignant, 0 = benign) |
+| `group_columns(columns, group)` | The columns of one measurement group: `mean`, `se` or `worst` |
+| `make_pipeline(classifier)` | Scaler and classifier as one object, which prevents data leakage |
+| `feature_importance(pipeline, X, y, seed)` | Importance of each feature, scaled to add up to 1. Uses the model's own importance when available (trees, Logistic Regression) and permutation importance for SVM and KNN |
+
+### `src/train.py`
+
+| Name | Description |
+|---|---|
+| `get_models(seed)` | The baseline and six classifiers, ordered from simplest to most complex |
+| `fit_and_score(...)` | Cross-validates on the training set, fits the pipeline and returns the test metrics |
+| `threshold_analysis(...)` | Recall, precision, missed cancers and false alarms at thresholds from 0.5 to 0.1, using cross-validated predictions on the training set |
+| `to_markdown(df)` | Formats a results table as Markdown for the README |
+| `main(...)` | Runs the whole workflow and saves the outputs |
+
+**Command-line options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--data_path` | `data/data.csv` | Path to the dataset |
+| `--out_dir` | `outputs` | Folder for results, model and plots |
+| `--test_size` | `0.2` | Share of data kept for testing |
+| `--seed` | `42` | Random seed for reproducible results |
+
+**Files created in `outputs/`:** `results.csv`, `results_extra.csv`, `threshold_analysis.csv`, `results.md`, `model.pkl`, `confusion_matrix.png`, `feature_importance.png`.
+
+### `app.py`
+
+A Streamlit app with three tabs:
+1. **Predict:** number inputs for all 30 measurements, grouped into mean, standard error and worst values. You can start from the typical (median) values of all, benign or malignant tumours. It shows the predicted class and the probability of malignant.
+2. **Data insights:** class balance, the distribution of any feature by diagnosis, and the correlation of each feature with a malignant diagnosis.
+3. **Model results:** the comparison, feature-group and threshold tables from `outputs/`.
+
+## 7. Modelling and evaluation
+
+### Scaling
+
+All features are standardised (mean 0, standard deviation 1) inside the pipeline. This matters for Logistic Regression, KNN and SVM, which are sensitive to scale. The scaler is fitted on training data only, in every cross-validation fold.
+
+### Validation
+
+- **Split:** 80% train / 20% test, stratified so both sets keep the same benign/malignant ratio.
+- **Cross-validation:** 5-fold stratified on the training set (accuracy, recall, F1 and ROC AUC).
+- **Reproducibility:** all random steps use `seed = 42`.
+- **Small data:** the test set has about 114 tumours, so a single missed tumour changes recall by about 2 percentage points. Cross-validation scores are the steadier guide.
+
+### Models
+
+| Model | Notes |
+|---|---|
+| Majority class (always benign) | Baseline. Any real model must beat it |
+| Logistic Regression | Simple linear model |
+| K-Nearest Neighbors | Classifies by the 5 most similar tumours |
+| Decision Tree | Depth limited to 4 to avoid overfitting |
+| SVM (RBF) | Non-linear model with probability estimates |
+| Random Forest | 300 trees |
+| Gradient Boosting | 200 shallow trees, learning rate 0.05 |
+
+### Metrics
+
+"Malignant" is the positive class.
+
+| Metric | Meaning |
+|---|---|
+| **Recall** | Of the malignant tumours, how many were found. **The most important metric here** |
+| **Precision** | Of the tumours predicted malignant, how many really are |
+| **Accuracy** | Share of all tumours classified correctly |
+| **F1** | Balance of precision and recall |
+| **ROC AUC** | How well the predicted probabilities rank malignant above benign |
+| **Missed Cancers** | Malignant tumours predicted as benign (false negatives). The dangerous mistake |
+| **False Alarms** | Benign tumours predicted as malignant (false positives). They lead to extra tests |
+
+### Model selection
+
+The best model has the highest cross-validated recall, then the highest CV F1. Recall comes first because a missed cancer is worse than a false alarm. The baseline is excluded. When models tie, the simpler one is chosen because it is easier to explain.
+
+### Decision-threshold analysis
+
+A tumour is called malignant when the predicted probability is at least the threshold. The default is 0.5. A lower threshold finds more cancers but raises more false alarms. The analysis uses cross-validated predictions on the **training** set at thresholds 0.5, 0.4, 0.3, 0.2 and 0.1, so the test set is never used to choose a threshold.
+
+### Feature-group experiments
+
+Logistic Regression is retrained using only the 10 mean values, only the 10 standard errors, or only the 10 worst values. This shows which kind of measurement carries the signal.
+
+## 8. Dashboard
+
+**Start it:**
+```bash
+python src/train.py --data_path data/data.csv     # creates outputs/model.pkl
+streamlit run app.py
+```
+Open the address shown in the terminal (usually `http://localhost:8501`).
+
+The dashboard needs `data/data.csv` and `outputs/model.pkl`. If either is missing, it shows an error asking you to run the training step. It always shows a warning that the project is for education only.
+
+## 9. Notebook
+
+`notebooks/breast_cancer_diagnostic.ipynb` is self-contained (it does not import from `src/`) and works in Google Colab or Jupyter. Sections:
+
+1. Setup
+2. Load the data (upload `data.csv`, or set `USE_BUILTIN = True` to use scikit-learn's built-in copy of the same dataset)
+3. Inspect the data
+4. Data cleaning
+5. Exploratory data analysis (class balance, boxplots, correlation heatmap, correlation with the target, PCA)
+6. Train/test split
+7. Model comparison
+8. Best model and confusion matrix
+9. Decision-threshold analysis
+10. Feature importance
+11. Feature-group experiments
+12. Save the model and results
+
+## 10. Assumptions and limitations
+
+- The dataset is small (569 tumours) and comes from one clinical source. The models have not been tested on other hospitals, populations or imaging methods.
+- The features are measured by an image-analysis program from a needle aspirate. A real diagnosis involves much more, such as imaging, biopsy and a pathologist.
+- Test-set scores are noisy because of the small test set. Cross-validation is the steadier guide.
+- Strongly correlated features share importance, so the importance values should not be read as exact.
+- Predicted probabilities have not been calibrated, so they should not be read as exact risks.
+- Even a very small number of missed cancers is unacceptable in practice. The model must not be used for diagnosis.
+
+## 11. Troubleshooting
+
+| Problem | Cause and fix |
+|---|---|
+| `ModuleNotFoundError: No module named 'preprocess'` | Run `python src/train.py` from the project root, and keep `preprocess.py` inside `src/` |
+| `FileNotFoundError: ... data.csv` | Put the file in `data/` and name it `data.csv`, or pass `--data_path` with the correct path |
+| `KeyError: 'diagnosis'` | The file has no `diagnosis` column. Check that you downloaded the Wisconsin Diagnostic dataset |
+| Dashboard says "Data or model not found" | Run `python src/train.py --data_path data/data.csv` first, from the project root |
+| `ModuleNotFoundError` for `streamlit` or `sklearn` | Run `pip install -r requirements.txt` |
+| Streamlit does not open in Google Colab | Run the dashboard on a local computer, or use the plots from the notebook |
+
+## 12. Future improvements
+
+- Tune hyperparameters with a grid or random search and repeated cross-validation
+- Calibrate the predicted probabilities
+- Explain single predictions with SHAP values
+- Use only a small set of uncorrelated features and check how much accuracy is lost
+- Validate on an independent breast cancer dataset
+- Deploy the dashboard (for example on Streamlit Community Cloud)
+- Add automated tests for the preprocessing functions
+
+## 13. Glossary
+
+| Term | Meaning |
+|---|---|
+| **Benign / malignant** | Not cancer / cancer |
+| **Fine needle aspirate** | Taking a few cells from a lump with a thin needle |
+| **Cell nucleus** | The part of a cell that holds its genetic material |
+| **Standardisation** | Rescaling a feature to mean 0 and standard deviation 1 |
+| **Pipeline** | A chain of steps (scaler, then model) fitted together, which prevents data leakage |
+| **Data leakage** | Letting information from the test data influence training |
+| **Stratified split** | A split that keeps the class ratio the same in each part |
+| **Cross-validation** | Repeating training and validation on several parts of the data to check the result is stable |
+| **Recall** | The share of real positives that the model finds |
+| **False negative** | A real positive that the model missed (here, a missed cancer) |
+| **Decision threshold** | The probability above which a tumour is called malignant |
+| **PCA** | A method that squeezes many features into 2 or 3 dimensions so they can be plotted |
+| **Baseline** | A simple model that more complex ones should beat |
+
+---
+
+## 14. Source code
+
+Full source of the project files, exactly as in the repository.
+
+### `src/preprocess.py`
+
+```python
+"""Data loading, cleaning and model-pipeline helpers for the Breast Cancer Diagnostic project.
+
+Written for the Breast Cancer Wisconsin (Diagnostic) dataset: an ID column, a
+diagnosis column (M = malignant, B = benign) and 30 measurements of cell nuclei
+(10 features, each as a mean, a standard error "_se" and a worst value "_worst").
+"""
+
+import numpy as np
+import pandas as pd
+from sklearn.inspection import permutation_importance
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+TARGET = "diagnosis"               # after clean(): "Malignant" or "Benign"
+ID_CANDIDATES = ["id", "ID", "Id"]
+GROUP_SUFFIXES = {"mean": "_mean", "se": "_se", "worst": "_worst"}
+
+
+def load_data(path):
+    """Read the Kaggle CSV file."""
+    return pd.read_csv(path)
+
+
+def clean(df):
+    """Clean the raw data.
+
+    - Strip spaces from column names.
+    - Drop columns that are completely empty (the Kaggle file has a stray "Unnamed: 32").
+    - Drop the ID column (it carries no information).
+    - Turn the diagnosis (M / B) into "Malignant" / "Benign".
+    """
+    df = df.copy()
+    df.columns = df.columns.str.strip()
+    df = df.dropna(axis=1, how="all")
+    df = df.drop(columns=[c for c in ID_CANDIDATES if c in df.columns])
+    letter = df[TARGET].astype(str).str.strip().str.upper().str[0]
+    df[TARGET] = np.where(letter == "M", "Malignant", "Benign")
+    return df
+
+
+def split_xy(df):
+    """Return the features X and the target y (1 = malignant, 0 = benign)."""
+    y = (df[TARGET] == "Malignant").astype(int)
+    X = df.drop(columns=TARGET)
+    return X, y
+
+
+def group_columns(columns, group):
+    """Columns of one measurement group: 'mean', 'se' or 'worst'."""
+    suffix = GROUP_SUFFIXES[group]
+    return [c for c in columns if c.endswith(suffix)]
+
+
+def make_pipeline(classifier):
+    """Scaling + classifier as one object.
+
+    All features are numeric and have very different ranges (area is in the hundreds,
+    smoothness is below 1), so they are standardised. The scaler is fitted on training
+    data only, which prevents data leakage.
+    """
+    return Pipeline([("scale", StandardScaler()), ("model", classifier)])
+
+
+def feature_importance(pipeline, X, y, seed=42):
+    """Importance of each feature, scaled to add up to 1.
+
+    Uses the model's own importance when it has one (tree models: feature_importances_,
+    Logistic Regression: |coefficients|). Models without one (SVM, KNN) use permutation
+    importance: how much the score drops when a feature is shuffled.
+    """
+    model = pipeline.steps[-1][1]
+    columns = list(pipeline.feature_names_in_)
+    if hasattr(model, "feature_importances_"):
+        values = model.feature_importances_
+    elif hasattr(model, "coef_"):
+        values = np.abs(model.coef_[0])
+    else:
+        values = permutation_importance(pipeline, X, y, n_repeats=10, random_state=seed,
+                                        scoring="roc_auc").importances_mean
+        values = np.clip(values, 0, None)
+    series = pd.Series(values, index=columns)
+    return (series / series.sum()).sort_values(ascending=False)
+```
+
+### `src/train.py`
+
+```python
+"""Train and evaluate the breast cancer diagnosis models.
+
+Usage:
+    python src/train.py --data_path data/data.csv
+"""
+
+import argparse
+import os
+import warnings
+
+import joblib
+import matplotlib
+
+matplotlib.use("Agg")  # draw plots to files, no window needed
+import matplotlib.pyplot as plt
+import pandas as pd
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (ConfusionMatrixDisplay, accuracy_score, confusion_matrix,
+                             f1_score, precision_score, recall_score, roc_auc_score)
+from sklearn.model_selection import (StratifiedKFold, cross_val_predict, cross_validate,
+                                     train_test_split)
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.svm import SVC
+from sklearn.tree import DecisionTreeClassifier
+
+from preprocess import (clean, feature_importance, group_columns, load_data, make_pipeline,
+                        split_xy)
+
+warnings.filterwarnings("ignore", category=FutureWarning)  # newer scikit-learn versions warn about SVC(probability=True)
+
+BASELINE = "Majority class (always benign)"
+THRESHOLDS = [0.5, 0.4, 0.3, 0.2, 0.1]
+
+
+def get_models(seed):
+    """Models ordered from simplest to most complex (ties are won by the simpler one)."""
+    return {
+        BASELINE: DummyClassifier(strategy="most_frequent"),
+        "Logistic Regression": LogisticRegression(max_iter=5000),
+        "K-Nearest Neighbors": KNeighborsClassifier(n_neighbors=5),
+        "Decision Tree": DecisionTreeClassifier(max_depth=4, random_state=seed),
+        "SVM (RBF)": SVC(probability=True, random_state=seed),
+        "Random Forest": RandomForestClassifier(n_estimators=300, random_state=seed, n_jobs=-1),
+        "Gradient Boosting": GradientBoostingClassifier(n_estimators=200, learning_rate=0.05,
+                                                        max_depth=2, random_state=seed),
+    }
+
+
+def fit_and_score(name, clf, X_train, X_test, y_train, y_test, cv):
+    """Cross-validate on the training set, then fit and score on the test set.
+
+    'Malignant' is the positive class.
+    - Missed Cancers (false negative): a malignant tumour predicted as benign. The dangerous mistake.
+    - False Alarms (false positive): a benign tumour predicted as malignant. Leads to extra tests.
+    """
+    pipe = make_pipeline(clf)
+    cv_scores = cross_validate(pipe, X_train, y_train, cv=cv,
+                               scoring=["accuracy", "recall", "f1", "roc_auc"])
+    pipe.fit(X_train, y_train)
+    pred = pipe.predict(X_test)
+    proba = pipe.predict_proba(X_test)[:, 1]
+    tn, fp, fn, tp = confusion_matrix(y_test, pred, labels=[0, 1]).ravel()
+    row = {
+        "Model": name,
+        "CV Accuracy": round(cv_scores["test_accuracy"].mean(), 4),
+        "CV Recall": round(cv_scores["test_recall"].mean(), 4),
+        "CV F1": round(cv_scores["test_f1"].mean(), 4),
+        "CV ROC AUC": round(cv_scores["test_roc_auc"].mean(), 4),
+        "Accuracy": round(accuracy_score(y_test, pred), 4),
+        "Precision": round(precision_score(y_test, pred, zero_division=0), 4),
+        "Recall": round(recall_score(y_test, pred), 4),
+        "F1": round(f1_score(y_test, pred), 4),
+        "ROC AUC": round(roc_auc_score(y_test, proba), 4),
+        "Missed Cancers": int(fn),
+        "False Alarms": int(fp),
+    }
+    print(row)
+    return row, pipe, pred
+
+
+def threshold_analysis(clf, X_train, y_train, cv):
+    """Trade-off between missed cancers and false alarms at different decision thresholds.
+
+    Uses cross-validated predictions on the TRAINING set, so the test set stays untouched.
+    A lower threshold flags more tumours as malignant: fewer misses, more false alarms.
+    """
+    proba = cross_val_predict(make_pipeline(clf), X_train, y_train, cv=cv, method="predict_proba")[:, 1]
+    rows = []
+    for t in THRESHOLDS:
+        pred = (proba >= t).astype(int)
+        tn, fp, fn, tp = confusion_matrix(y_train, pred, labels=[0, 1]).ravel()
+        rows.append({"Threshold": t,
+                     "Recall": round(recall_score(y_train, pred), 4),
+                     "Precision": round(precision_score(y_train, pred, zero_division=0), 4),
+                     "Missed Cancers": int(fn), "False Alarms": int(fp)})
+    return pd.DataFrame(rows).set_index("Threshold")
+
+
+def to_markdown(df, index_name="Model"):
+    """Format a table as Markdown so it can be pasted into the README."""
+    cols = [index_name] + list(df.columns)
+    lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
+    for name, row in df.astype(object).iterrows():  # astype(object) keeps integers as integers
+        lines.append("| " + " | ".join([str(name)] + [str(v) for v in row.values]) + " |")
+    return "\n".join(lines)
+
+
+def main(data_path, out_dir, test_size, seed):
+    df = clean(load_data(data_path))
+    X, y = split_xy(df)
+    print("Rows:", len(df), "| Features:", X.shape[1], "| Malignant share:", round(y.mean(), 3))
+    print("Missing values:", int(X.isna().sum().sum()))
+
+    # Stratified split keeps the malignant/benign ratio the same in train and test
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=test_size, stratify=y, random_state=seed)
+    print("Train:", X_train.shape, "Test:", X_test.shape)
+
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+
+    rows, fitted, predictions = [], {}, {}
+    for name, clf in get_models(seed).items():
+        row, pipe, pred = fit_and_score(name, clf, X_train, X_test, y_train, y_test, cv)
+        rows.append(row)
+        fitted[name], predictions[name] = pipe, pred
+    results = pd.DataFrame(rows).set_index("Model")
+
+    # Best model: fewest missed cancers (highest CV recall), then CV F1. The baseline is not eligible.
+    candidates = results.drop(index=BASELINE)
+    best = candidates.sort_values(["CV Recall", "CV F1"], ascending=False).index[0]
+    print("\nBest model:", best)
+
+    # Which group of measurements carries the signal? (Logistic Regression on each group)
+    extra = []
+    for group, label in [("mean", "mean values"), ("se", "standard errors"), ("worst", "worst values")]:
+        cols = group_columns(X.columns, group)
+        row, _, _ = fit_and_score(f"Logistic Regression ({label} only, {len(cols)} features)",
+                                  LogisticRegression(max_iter=5000),
+                                  X_train[cols], X_test[cols], y_train, y_test, cv)
+        extra.append(row)
+    extra_results = pd.DataFrame(extra).set_index("Model")
+
+    thresholds = threshold_analysis(get_models(seed)[best], X_train, y_train, cv)
+
+    # Save results, model and plots
+    os.makedirs(out_dir, exist_ok=True)
+    results.to_csv(os.path.join(out_dir, "results.csv"))
+    extra_results.to_csv(os.path.join(out_dir, "results_extra.csv"))
+    thresholds.to_csv(os.path.join(out_dir, "threshold_analysis.csv"))
+    with open(os.path.join(out_dir, "results.md"), "w") as f:
+        f.write(to_markdown(results) + "\n\nFeature-group experiments:\n\n" + to_markdown(extra_results)
+                + f"\n\nThreshold analysis ({best}, cross-validated on the training set):\n\n"
+                + to_markdown(thresholds, "Threshold") + "\n")
+    joblib.dump(fitted[best], os.path.join(out_dir, "model.pkl"))
+
+    ConfusionMatrixDisplay.from_predictions(
+        y_test, predictions[best], labels=[0, 1], display_labels=["Benign", "Malignant"], cmap="Blues")
+    plt.title(f"Confusion matrix: {best}")
+    plt.savefig(os.path.join(out_dir, "confusion_matrix.png"), dpi=150, bbox_inches="tight")
+    plt.close()
+
+    importance = feature_importance(fitted[best], X_test, y_test, seed).head(10)[::-1]
+    importance.plot(kind="barh", figsize=(7, 5), title=f"Top 10 features: {best}")
+    plt.savefig(os.path.join(out_dir, "feature_importance.png"), dpi=150, bbox_inches="tight")
+    plt.close()
+
+    print("\n", results.T)
+    print("\n", extra_results.T)
+    print("\n", thresholds)
+    print(f"\nSaved results, model and plots to {out_dir}/")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data_path", default="data/data.csv")
+    parser.add_argument("--out_dir", default="outputs")
+    parser.add_argument("--test_size", type=float, default=0.2)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+    main(args.data_path, args.out_dir, args.test_size, args.seed)
+```
+
+### `app.py`
+
+```python
+"""Streamlit dashboard for the Breast Cancer Diagnostic project.
+
+Run `python src/train.py --data_path data/data.csv` first (creates outputs/model.pkl),
+then start the dashboard with:
+    streamlit run app.py
+"""
+
+import os
+import sys
+
+import joblib
+import pandas as pd
+import streamlit as st
+
+sys.path.append(os.path.join(os.path.dirname(__file__), "src"))
+from preprocess import TARGET, clean, group_columns, load_data, split_xy  # noqa: E402
+
+DATA_PATH = "data/data.csv"
+MODEL_PATH = "outputs/model.pkl"
+RESULTS_PATH = "outputs/results.csv"
+EXTRA_PATH = "outputs/results_extra.csv"
+THRESHOLD_PATH = "outputs/threshold_analysis.csv"
+
+st.set_page_config(page_title="Breast Cancer Diagnostic", layout="wide")
+st.title("Breast Cancer Diagnostic Dashboard")
+st.caption("Predict whether a breast tumour is benign or malignant from cell nucleus measurements.")
+st.warning("Educational project only. This is not a medical device and must not be used for "
+           "diagnosis. Only a doctor can diagnose cancer.")
+
+try:
+    raw = clean(load_data(DATA_PATH))
+    model = joblib.load(MODEL_PATH)
+except FileNotFoundError:
+    st.error("Data or model not found. Run `python src/train.py --data_path data/data.csv` first.")
+    st.stop()
+
+X, y = split_xy(raw)
+features = list(model.feature_names_in_)
+
+tab_predict, tab_data, tab_results = st.tabs(["Predict", "Data insights", "Model results"])
+
+# ---- Tab 1: prediction ----
+with tab_predict:
+    st.subheader("Enter the measurements")
+    profile = st.radio("Start from the typical (median) values of:",
+                       ["All tumours", "Benign tumours", "Malignant tumours"], horizontal=True)
+    if profile == "Benign tumours":
+        defaults = X[raw[TARGET] == "Benign"].median()
+    elif profile == "Malignant tumours":
+        defaults = X[raw[TARGET] == "Malignant"].median()
+    else:
+        defaults = X.median()
+
+    chosen = {}
+    for group, title in [("mean", "Mean values"), ("se", "Standard errors"), ("worst", "Worst (largest) values")]:
+        with st.expander(title, expanded=(group == "mean")):
+            cols = st.columns(3)
+            for i, feature in enumerate(group_columns(features, group)):
+                chosen[feature] = cols[i % 3].number_input(
+                    feature, min_value=float(X[feature].min()), max_value=float(X[feature].max()),
+                    value=float(defaults[feature]), format="%.4f", key=f"{profile}_{feature}")
+
+    if st.button("Predict", type="primary"):
+        row = pd.DataFrame([chosen])[features]
+        p_malignant = float(model.predict_proba(row)[0, 1])
+        if p_malignant >= 0.5:
+            st.error(f"Predicted: MALIGNANT (probability {p_malignant:.1%})")
+        else:
+            st.success(f"Predicted: benign (probability of malignant {p_malignant:.1%})")
+        st.progress(p_malignant, text="Probability of malignant")
+
+# ---- Tab 2: data insights ----
+with tab_data:
+    st.subheader("Class balance")
+    st.bar_chart(raw[TARGET].value_counts())
+
+    st.subheader("Feature distribution by diagnosis")
+    feature = st.selectbox("Feature", features,
+                           index=features.index("radius_mean") if "radius_mean" in features else 0,
+                           key="insight_feature")
+    bins = pd.cut(raw[feature], bins=20)
+    table = pd.crosstab(bins, raw[TARGET])
+    table.index = [f"{iv.mid:.3g}" for iv in table.index]
+    st.bar_chart(table)
+    st.caption("Number of tumours in each value range. Malignant and benign tumours overlap less "
+               "for the more informative features.")
+
+    st.subheader("Correlation of each feature with a malignant diagnosis")
+    corr = X.corrwith(y).sort_values(ascending=False)
+    st.bar_chart(corr)
+
+# ---- Tab 3: model results ----
+with tab_results:
+    if os.path.exists(RESULTS_PATH):
+        st.subheader("Model comparison")
+        st.dataframe(pd.read_csv(RESULTS_PATH, index_col=0))
+    if os.path.exists(EXTRA_PATH):
+        st.subheader("Which group of measurements carries the signal?")
+        st.dataframe(pd.read_csv(EXTRA_PATH, index_col=0))
+    if os.path.exists(THRESHOLD_PATH):
+        st.subheader("Decision threshold: missed cancers vs false alarms")
+        st.dataframe(pd.read_csv(THRESHOLD_PATH, index_col=0))
+    st.caption("Missed Cancers: malignant tumours predicted as benign (the dangerous mistake). "
+               "False Alarms: benign tumours predicted as malignant.")
+```
+
+### `requirements.txt`
+
+```
+pandas
+numpy
+scikit-learn
+matplotlib
+seaborn
+joblib
+streamlit
+```
+
+### `.gitignore`
+
+```
+# Trained models and generated outputs
+*.pkl
+outputs/
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# OS
+.DS_Store
+```
